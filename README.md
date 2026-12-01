@@ -94,3 +94,9 @@ mzpaq compress reads.fastq reads.mzq --quality lzma
 Decompression reads the settings from the archive automatically. See the
 [FASTQ and archive guide](docs/algorithm.md) for input and compatibility details
 and [third-party notices](THIRD_PARTY.md) for dependency credits.
+
+## Citation
+
+El Allali, A., and Arshad, M. (2019). MZPAQ: a FASTQ data compression tool.
+*Source Code for Biology and Medicine*, 14, article 3.
+[doi:10.1186/s13029-019-0073-5](https://doi.org/10.1186/s13029-019-0073-5)
