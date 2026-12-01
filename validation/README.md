@@ -1,27 +1,41 @@
 # Validation
 
-The integration suite requires Python 3 and a built MZPAQ executable. Run it
-from the project directory.
+Build MZPAQ and run the following commands from the project directory using
+Python 3.9 or later. The integration suite checks byte-for-byte FASTQ
+restoration, both quality codecs, all three DNA compression levels, invalid
+input, damaged archives, and output protection.
 
-```sh
-python tests/integration.py build/mzpaq.exe
-```
-
-Replace `build/mzpaq.exe` with the path to your executable if needed. The suite
-checks byte-for-byte FASTQ restoration, both quality codecs, all three DNA
-compression levels, invalid input, damaged archives, and output protection.
-
-The local validation tool runs on Windows with Python 3, gzip, and XZ. Supply a
-FASTQ path with `--input`.
+## Windows (PowerShell)
 
 ```powershell
-python validation/benchmark.py --input reads.fastq --sample-mib 16
+py -3 .\tests\integration.py .\build\mzpaq.exe
+py -3 .\validation\benchmark.py --input .\reads.fastq --sample-mib 16
 ```
+
+The validation runner looks for `gzip` and `xz` on `PATH`, then in the default
+Rtools45 installation. Use `python` in place of `py -3` if that is how you
+launch Python 3.
+
+## Linux
+
+The validation runner uses `gzip` and `xz` from `PATH`. On Debian or Ubuntu,
+install them with `sudo apt install gzip xz-utils`.
+
+```sh
+python3 tests/integration.py ./build-linux/mzpaq
+python3 validation/benchmark.py --input ./reads.fastq --sample-mib 16
+```
+
+## Validating your own files
+
+Replace `reads.fastq` with your input file. Use `--exe`, `--gzip`, or `--xz`
+to select a different executable path.
 
 Pass `--input` more than once to check multiple files. The runner accepts FASTQ
 and gzip-compressed FASTQ sources and reads them without modifying them. It
 takes a sample of complete records from each source, runs compression and
 decompression, and checks the restored data against the sample's SHA-256 hash.
 
-Use `--help` for executable path options and other settings. The runner saves
-its reports, logs, samples, and archives locally under `validation/runs/`.
+The runner saves reports, logs, samples, and archives under
+`validation/runs/`. Both platforms record wall time and verify SHA-256 hashes.
+On Windows, `results.json` also includes peak working set and CPU time.

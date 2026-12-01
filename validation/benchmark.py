@@ -1,7 +1,7 @@
 """Reproducible, sequential real-FASTQ validation. Standard library only.
 
-Example (Windows, from project root):
-    python validation/benchmark.py --input reads.fastq --sample-mib 16
+Run from the project directory with Python 3.9 or later. See
+validation/README.md for Windows and Linux examples.
 
 No network requests. Original inputs are never modified. Each invocation creates
 a new run directory. Windows process counters supply peak working set and CPU
@@ -17,6 +17,7 @@ import json
 import os
 import pathlib
 import platform
+import shutil
 import struct
 import subprocess
 import sys
@@ -34,6 +35,17 @@ def digest(path):
         for chunk in iter(lambda: stream.read(MIB), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def find_tool(name):
+    executable = shutil.which(name)
+    if executable:
+        return pathlib.Path(executable)
+    if os.name == "nt":
+        fallback = pathlib.Path("C:/rtools45/usr/bin") / f"{name}.exe"
+        if fallback.is_file():
+            return fallback
+    return None
 
 
 def counters(process):
@@ -188,7 +200,8 @@ def save_report(run, result):
              "Local source files were read without modification. Samples are deterministic prefixes of complete FASTQ records.",
              "Each configuration was measured once, sequentially, with default MZPAQ block budget (8 MiB) and no concurrent benchmark jobs.",
              "Wall time includes process startup and disk I/O; no cache flush or warmup was performed.",
-             "Peak RAM is Windows PeakWorkingSetSize for the child process (not private bytes or commit charge).",
+             ("Peak RAM is the Windows peak working set for the child process."
+              if os.name == "nt" else "Peak RAM and CPU time are unavailable on this platform."),
              "MiB means 1,048,576 bytes. Compression ratio = original bytes / archive bytes.",
              "Baseline gzip/XZ input is supplied on standard input, avoiding original filename/timestamp metadata.",
              "The MZPAQ quality mode 'lzma' uses LZMA2/XZ internally; 'xz-6' compresses the entire FASTQ with LZMA2.",
@@ -228,16 +241,26 @@ def save_report(run, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sample-mib", type=int, default=16)
-    parser.add_argument("--exe", type=pathlib.Path, default=ROOT / "build" / "mzpaq.exe")
-    parser.add_argument("--gzip", type=pathlib.Path, default=pathlib.Path("C:/rtools45/usr/bin/gzip.exe"))
-    parser.add_argument("--xz", type=pathlib.Path, default=pathlib.Path("C:/rtools45/usr/bin/xz.exe"))
+    default_exe = ROOT / ("build/mzpaq.exe" if os.name == "nt" else "build-linux/mzpaq")
+    parser.add_argument("--exe", type=pathlib.Path, default=default_exe,
+                        help="path to the MZPAQ executable (defaults to the platform build output)")
+    parser.add_argument("--gzip", type=pathlib.Path, help="path to gzip (defaults to automatic lookup)")
+    parser.add_argument("--xz", type=pathlib.Path, help="path to xz (defaults to automatic lookup)")
     parser.add_argument("--input", type=pathlib.Path, action="append", required=True,
                         help="FASTQ or gzip-compressed FASTQ path, repeat for each source")
     args = parser.parse_args()
     if not 1 <= args.sample_mib <= 1024:
         parser.error("--sample-mib must be between 1 and 1024")
+    for option, path in (("exe", args.exe), ("gzip", args.gzip), ("xz", args.xz)):
+        if path is None:
+            path = find_tool(option)
+        if path is None:
+            parser.error(f"{option} not found. Install it or pass --{option} PATH.")
+        if not path.is_file():
+            parser.error(f"file not found: {path}. Pass --{option} PATH to select the executable.")
+        setattr(args, option, path.resolve())
     sources = args.input
-    for path in [args.exe, args.gzip, args.xz, *sources]:
+    for path in sources:
         if not path.is_file():
             parser.error(f"file not found: {path}")
     started = datetime.datetime.now(datetime.timezone.utc)
@@ -293,7 +316,10 @@ def main():
                 # Keep input samples and archives for review, reclaim only this
                 # script's successful per-configuration reconstruction.
                 restored.unlink()
-                print(f"PASS {name} {config}: ratio={row['ratio']:.3f} C={compression['wall_seconds']:.2f}s D={decompression['wall_seconds']:.2f}s RAM={compression['peak_working_set_bytes']}", flush=True)
+                peak_memory = compression["peak_working_set_bytes"]
+                print(f"PASS {name} {config}: ratio={row['ratio']:.3f} "
+                      f"C={compression['wall_seconds']:.2f}s D={decompression['wall_seconds']:.2f}s "
+                      f"RAM={peak_memory if peak_memory is not None else 'N/A'}", flush=True)
         for sample in result["samples"].values():
             if digest(pathlib.Path(sample["source"])) != sample["source_sha256"]:
                 raise RuntimeError("original source changed during benchmark")

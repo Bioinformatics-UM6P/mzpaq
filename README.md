@@ -58,6 +58,9 @@ If you share the Linux executable, build it for the target CPU architecture.
 The receiving system needs compatible liblzma and system runtime libraries.
 Windows and Linux builds use the same `.mzq` archive format.
 
+See the [validation guide](validation/README.md) for integration tests and local
+FASTQ checks on Windows and Linux.
+
 ## Usage
 
 ```sh

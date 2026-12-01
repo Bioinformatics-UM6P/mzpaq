@@ -1,6 +1,7 @@
 """Black-box losslessness, codec coverage, and failure-handling tests.
 
-Run: python tests/integration.py build/mzpaq.exe
+Pass the path to the built MZPAQ executable. See validation/README.md
+for Windows and Linux commands.
 No Python packages are needed. All generated data live in a temporary directory.
 """
 import hashlib
