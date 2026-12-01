@@ -1,0 +1,11 @@
+/build/
+/build-*/
+*.mzq
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+!/examples/tiny.fastq
+__pycache__/
+/reference/
+/validation/runs/

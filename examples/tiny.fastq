@@ -1,0 +1,8 @@
+@read:1 example
+ACGTNNacgt
++
+IIIIIIIIII
+@read:2 variable-length
+GATTACA
++read:2 variable-length
+HHHHHHH
