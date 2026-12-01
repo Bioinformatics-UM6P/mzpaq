@@ -32,6 +32,8 @@ Build on a Linux machine or in a Linux distribution running under WSL. The
 build requires CMake 3.16 or later, a C++17 compiler, and the liblzma development
 package. The integration tests also require Python 3.
 
+If you lack administrator access, follow the [no-sudo Conda guide](README-conda.md).
+
 Install the dependencies on Debian or Ubuntu with apt.
 
 ```sh

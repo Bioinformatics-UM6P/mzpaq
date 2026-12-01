@@ -20,6 +20,7 @@ launch Python 3.
 
 The validation runner uses `gzip` and `xz` from `PATH`. On Debian or Ubuntu,
 install them with `sudo apt install gzip xz-utils`.
+The [no-sudo Conda guide](../README-conda.md) installs both tools in a user environment.
 
 ```sh
 python3 tests/integration.py ./build-linux/mzpaq
