@@ -118,18 +118,21 @@ class Integration(unittest.TestCase):
         source.write_bytes(content)
         for quality in ("zpaq", "lzma"):
             args = ("--quality", quality, "--block-size", 4096)
+            workers = 3 if quality == "zpaq" else 64
             serial = self.root / f"{quality}-serial.mzq"
             parallel = self.root / f"{quality}-parallel.mzq"
             restored = self.root / f"{quality}-restored.fastq"
             run("compress", source, serial, *args, "--threads", 1)
-            run("compress", source, parallel, *args, "--threads", 3)
+            result = run("compress", source, parallel, *args, "--threads", workers)
+            self.assertEqual(b"more than 32 block workers can require substantial RAM" in result.stderr,
+                             workers > 32)
             data = parallel.read_bytes()
             self.assertEqual(data, serial.read_bytes())
             blocks, _ = frames(data)
             self.assertGreater(len(blocks), 3)
             self.assertTrue(any(block[2][3][0] == (4 if quality == "zpaq" else 3) for block in blocks))
-            run("test", serial, "--threads", 3)
-            run("decompress", serial, restored, "--threads", 3)
+            run("test", serial, "--threads", workers)
+            run("decompress", serial, restored, "--threads", workers)
             self.assertEqual(restored.read_bytes(), content)
 
             broken = self.root / f"{quality}-broken.mzq"
@@ -210,8 +213,9 @@ class Integration(unittest.TestCase):
         for command in (("compress", source, self.root / "bad.mzq"),
                         ("decompress", "missing.mzq", self.root / "bad.fq"),
                         ("test", "missing.mzq")):
-            for invalid in (0, 33):
-                self.assertIn(b"threads must be 1..32", run(*command, "--threads", invalid, ok=False).stderr)
+            self.assertIn(b"threads must be positive", run(*command, "--threads", 0, ok=False).stderr)
+            self.assertIn(b"thread count exceeds supported range",
+                          run(*command, "--threads", 1 << 63, ok=False).stderr)
 
 
 if __name__ == "__main__":

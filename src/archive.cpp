@@ -26,8 +26,10 @@ class OrderedBlocks {
     }
 public:
     explicit OrderedBlocks(unsigned threads): threads_(threads) {
-        require(threads >= 1 && threads <= max_threads,
-                "threads must be 1.." + std::to_string(max_threads));
+        require(threads > 0, "threads must be positive");
+        if (threads > 32) {
+            std::cerr << "mzpaq: warning: more than 32 block workers can require substantial RAM.\n";
+        }
     }
 
     template<class Job, class Consume>

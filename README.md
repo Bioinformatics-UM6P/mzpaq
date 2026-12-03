@@ -86,7 +86,7 @@ existing outputs.
 | `--quality zpaq\|lzma` | `zpaq` | Quality-score codec. |
 | `--level 1\|2\|3` | `2` | DNA compression level. |
 | `--block-size BYTES` | `8388608` | Target input block size, including record overhead. Accepts 1,024 to 67,108,864 bytes. |
-| `--threads N` | `1` | Number of archive blocks to process concurrently. Accepts 1 to 32. |
+| `--threads N` | `1` | Maximum number of archive blocks to process concurrently. Takes a positive integer. |
 
 Use `--quality lzma` to select LZMA quality-score compression.
 
@@ -107,7 +107,8 @@ mzpaq decompress reads.mzq restored.fastq --threads 4
 ```
 
 Each worker processes an independent archive block and uses its own codec
-memory and buffers. A single-block file uses one worker. With identical
+memory and buffers. **Using more than 32 workers can require substantial RAM.**
+A single-block file uses one worker. With identical
 compression settings, changing the thread count preserves the archive bytes.
 
 Decompression reads the settings from the archive automatically. See the

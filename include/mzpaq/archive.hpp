@@ -1,7 +1,6 @@
 #pragma once
 #include "codec.hpp"
 namespace mzpaq {
-constexpr unsigned max_threads = 32;
 struct Options {
     unsigned level = 2;
     uint64_t block_size = 8 * MiB;

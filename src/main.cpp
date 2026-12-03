@@ -12,7 +12,7 @@ void help() {
         "  mzpaq test INPUT.mzq [--threads N]\n"
         "  mzpaq --version\n\n"
         "Defaults: ZPAQ quality scores, DNA level 2, 8388608-byte block budget.\n"
-        "Block workers: 1 by default, up to " << mzpaq::max_threads << " with --threads.\n"
+        "Block workers: 1 by default. Choose a positive count with --threads.\n"
         "Unwrapped four-line FASTQ only. Input and existing output files are preserved.\n";
 }
 uint64_t number(const std::string& text) {
@@ -22,8 +22,8 @@ uint64_t number(const std::string& text) {
 }
 unsigned thread_count(const std::string& text) {
     auto n = number(text);
-    mzpaq::require(n >= 1 && n <= mzpaq::max_threads,
-                   "threads must be 1.." + std::to_string(mzpaq::max_threads));
+    mzpaq::require(n > 0, "threads must be positive");
+    mzpaq::require(n <= std::numeric_limits<unsigned>::max(), "thread count exceeds supported range");
     return unsigned(n);
 }
 unsigned read_threads(int argc, char** argv, int first, const char* usage) {
