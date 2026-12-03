@@ -1,7 +1,8 @@
 #include "mzpaq/archive.hpp"
 #include "mzpaq/fastq.hpp"
+#include <deque>
+#include <future>
 #include <iostream>
-#include <memory>
 #include <random>
 
 namespace mzpaq {
@@ -9,6 +10,54 @@ namespace {
 constexpr uint32_t block_tag = 0x314b4c42; // BLK1
 constexpr uint32_t end_tag = 0x31444e45;   // END1
 constexpr uint64_t max_payload = 2 * max_block + MiB;
+
+// Workers own their inputs. The reader consumes results in submission order
+// and bounds the number of queued and running blocks.
+template<class Result>
+class OrderedBlocks {
+    unsigned threads_;
+    std::deque<std::future<Result>> pending_;
+
+    template<class Consume>
+    void consume_next(Consume& consume) {
+        auto result = pending_.front().get();
+        pending_.pop_front();
+        consume(result);
+    }
+public:
+    explicit OrderedBlocks(unsigned threads): threads_(threads) {
+        require(threads >= 1 && threads <= max_threads,
+                "threads must be 1.." + std::to_string(max_threads));
+    }
+
+    template<class Job, class Consume>
+    void submit(Job job, Consume& consume) {
+        if (threads_ == 1) {
+            auto result = job();
+            consume(result);
+        } else {
+            if (pending_.size() == threads_) consume_next(consume);
+            pending_.push_back(std::async(std::launch::async, std::move(job)));
+        }
+    }
+
+    template<class Consume>
+    void finish(Consume& consume) {
+        while (!pending_.empty()) consume_next(consume);
+    }
+};
+
+struct Totals {
+    uint64_t bytes = 0, records = 0, blocks = 0;
+    uint32_t checksum = 0;
+
+    void add(const Bytes& raw, uint32_t count) {
+        bytes += raw.size();
+        records += count;
+        ++blocks;
+        checksum = crc32(raw.data(), raw.size(), checksum);
+    }
+};
 void put32(Bytes& b, uint32_t x) { for (int i = 0; i < 4; ++i) { b.push_back(uint8_t(x)); x >>= 8; } }
 void put64(Bytes& b, uint64_t x) { for (int i = 0; i < 8; ++i) { b.push_back(uint8_t(x)); x >>= 8; } }
 uint32_t get32(Cursor& c) { uint32_t x = 0; for (int i = 0; i < 4; ++i) x |= uint32_t(c.byte()) << (8 * i); return x; }
@@ -91,8 +140,11 @@ Encoded pack(const Bytes& data, Codec codec, unsigned level, const std::vector<s
     if (bytes.size() >= data.size()) return {Codec::raw, data.size(), data};
     return {codec, data.size(), std::move(bytes)};
 }
-void pack_block(std::ostream& out, const std::vector<Record>& records, const Options& options,
-                uint64_t& total, uint64_t& count, uint64_t& blocks, uint32_t& checksum) {
+struct PackedBlock {
+    Bytes header, payload, raw;
+    uint32_t count;
+};
+PackedBlock pack_block(const std::vector<Record>& records, const Options& options) {
     auto raw = original(records); auto streams = split(records);
     std::vector<size_t> lengths;
     for (const auto& r: records) lengths.push_back(r.line[0].size() - 1);
@@ -111,11 +163,46 @@ void pack_block(std::ostream& out, const std::vector<Record>& records, const Opt
     Bytes header; put32(header, block_tag); put64(header, raw.size());
     put32(header, uint32_t(records.size())); put32(header, crc32(raw));
     put64(header, payload.size()); put32(header, crc32(payload));
-    write_checked(out, header); write(out, payload);
-    total += raw.size(); count += records.size(); ++blocks;
-    checksum = crc32(raw.data(), raw.size(), checksum);
+    return {std::move(header), std::move(payload), std::move(raw), uint32_t(records.size())};
 }
-void decode_file(const std::filesystem::path& input, std::ostream* out) {
+struct BlockInfo {
+    uint64_t raw_size;
+    uint32_t count, raw_crc;
+    uint64_t payload_size;
+    uint32_t payload_crc;
+};
+struct DecodedBlock {
+    Bytes raw;
+    uint32_t count;
+    bool terminated;
+};
+DecodedBlock unpack_block(const Bytes& payload, const BlockInfo& info, unsigned level, unsigned quality) {
+    require(crc32(payload) == info.payload_crc, "compressed block checksum mismatch");
+    Cursor p(payload); Streams s; std::vector<size_t> lengths;
+    for (unsigned stream = 0; stream < 4; ++stream) {
+        auto codec = Codec(p.byte()); auto n = get64(p), encoded_size = get64(p);
+        require(n <= max_block && encoded_size <= max_payload, "invalid stream dimensions");
+        require(codec == Codec::raw ||
+            (stream == 0 && codec == Codec::lzma) ||
+            (stream == 1 && codec == Codec::headers) ||
+            (stream == 2 && codec == Codec::dna) ||
+            (stream == 3 && uint8_t(codec) == quality), "unexpected stream codec");
+        auto text = p.string(size_t(encoded_size)); Bytes encoded(text.begin(), text.end()), decoded;
+        if (codec == Codec::headers) decoded = decode_headers(encoded, lengths);
+        else if (codec == Codec::dna) decoded = decode_dna(encoded, size_t(n), level);
+        else decoded = decode_general(encoded, codec, size_t(n));
+        require(decoded.size() == n, "decoded stream size mismatch");
+        if (stream == 0) { s.metadata = std::move(decoded); lengths = header_lengths(s.metadata, info.count, info.raw_size); }
+        else if (stream == 1) s.headers = std::move(decoded);
+        else if (stream == 2) s.sequence = std::move(decoded);
+        else s.qualities = std::move(decoded);
+    }
+    p.end(); auto restored = join(s, info.raw_size, info.count); auto raw = original(restored);
+    require(crc32(raw) == info.raw_crc, "reconstructed block checksum mismatch");
+    return {std::move(raw), info.count, restored.back().ending[3] != 0};
+}
+void decode_file(const std::filesystem::path& input, std::ostream* out, unsigned threads) {
+    OrderedBlocks<DecodedBlock> work(threads);
     std::ifstream in(input, std::ios::binary); require(bool(in), "cannot open archive: " + input.string());
     auto bytes = read_checked(in, 28); Cursor header(bytes);
     require(header.string(8) == "MZPAQCPP", "not an MZPAQ C++ archive");
@@ -124,56 +211,42 @@ void decode_file(const std::filesystem::path& input, std::ostream* out) {
     uint64_t block_size = get64(header);
     require(level >= 1 && level <= 3 && (quality == 3 || quality == 4) &&
             block_size >= 1024 && block_size <= max_block, "invalid archive options");
-    uint64_t total = 0, records = 0, blocks = 0; uint32_t checksum = 0;
+    Totals totals;
     bool previous_terminated = true;
+    auto consume = [&](const DecodedBlock& block) {
+        require(previous_terminated, "missing record terminator before next block");
+        previous_terminated = block.terminated;
+        if (out) write(*out, block.raw);
+        totals.add(block.raw, block.count);
+    };
     for (;;) {
         // All frame headers have 32 bytes plus CRC; tag distinguishes the footer.
         auto frame = read_checked(in, 32); Cursor f(frame); auto tag = get32(f);
         if (tag == end_tag) {
+            work.finish(consume);
             auto expected_total = get64(f), expected_records = get64(f), expected_blocks = get64(f);
             auto expected_checksum = get32(f);
-            require(total == expected_total && records == expected_records && blocks == expected_blocks &&
-                checksum == expected_checksum, "archive footer totals/checksum mismatch");
+            require(totals.bytes == expected_total && totals.records == expected_records &&
+                totals.blocks == expected_blocks && totals.checksum == expected_checksum,
+                "archive footer totals/checksum mismatch");
             require(in.peek() == std::char_traits<char>::eof() && !in.bad(), "trailing archive data");
-            std::cerr << (out ? "Decompressed " : "Verified ") << records << " records, " << total << " bytes, " << blocks << " blocks\n";
+            std::cerr << (out ? "Decompressed " : "Verified ") << totals.records << " records, "
+                      << totals.bytes << " bytes, " << totals.blocks << " blocks\n";
             return;
         }
-        require(tag == block_tag && previous_terminated, "invalid block tag or missing record terminator");
-        uint64_t raw_size = get64(f); uint32_t count = get32(f), raw_crc = get32(f);
-        uint64_t payload_size = get64(f); uint32_t payload_crc = get32(f);
-        require(raw_size > 0 && raw_size <= max_block && count > 0 && count <= (raw_size + 1) / 6 &&
-                payload_size <= max_payload, "invalid block dimensions");
-        auto payload = read(in, size_t(payload_size));
-        require(crc32(payload) == payload_crc, "compressed block checksum mismatch");
-        Cursor p(payload); Streams s; std::vector<size_t> lengths;
-        for (unsigned stream = 0; stream < 4; ++stream) {
-            auto codec = Codec(p.byte()); auto n = get64(p), encoded_size = get64(p);
-            require(n <= max_block && encoded_size <= max_payload, "invalid stream dimensions");
-            require(codec == Codec::raw ||
-                (stream == 0 && codec == Codec::lzma) ||
-                (stream == 1 && codec == Codec::headers) ||
-                (stream == 2 && codec == Codec::dna) ||
-                (stream == 3 && uint8_t(codec) == quality), "unexpected stream codec");
-            auto text = p.string(size_t(encoded_size)); Bytes encoded(text.begin(), text.end()), decoded;
-            if (codec == Codec::headers) decoded = decode_headers(encoded, lengths);
-            else if (codec == Codec::dna) decoded = decode_dna(encoded, size_t(n), level);
-            else decoded = decode_general(encoded, codec, size_t(n));
-            require(decoded.size() == n, "decoded stream size mismatch");
-            if (stream == 0) { s.metadata = std::move(decoded); lengths = header_lengths(s.metadata, count, raw_size); }
-            else if (stream == 1) s.headers = std::move(decoded);
-            else if (stream == 2) s.sequence = std::move(decoded);
-            else s.qualities = std::move(decoded);
-        }
-        p.end(); auto restored = join(s, raw_size, count); auto raw = original(restored);
-        require(crc32(raw) == raw_crc, "reconstructed block checksum mismatch");
-        previous_terminated = restored.back().ending[3] != 0;
-        if (out) write(*out, raw);
-        total += raw_size; records += count; ++blocks;
-        checksum = crc32(raw.data(), raw.size(), checksum);
+        require(tag == block_tag, "invalid block tag");
+        BlockInfo info{get64(f), get32(f), get32(f), get64(f), get32(f)};
+        require(info.raw_size > 0 && info.raw_size <= max_block && info.count > 0 &&
+                info.count <= (info.raw_size + 1) / 6 && info.payload_size <= max_payload, "invalid block dimensions");
+        auto payload = read(in, size_t(info.payload_size));
+        work.submit([payload = std::move(payload), info, level, quality] {
+            return unpack_block(payload, info, level, quality);
+        }, consume);
     }
 }
 }
 void compress_file(const std::filesystem::path& input, const std::filesystem::path& output, const Options& options) {
+    OrderedBlocks<PackedBlock> work(options.threads);
     require(options.level >= 1 && options.level <= 3, "level must be 1, 2, or 3");
     require(options.block_size >= 1024 && options.block_size <= max_block, "block size must be 1024..67108864 bytes");
     require(options.quality == Codec::zpaq || options.quality == Codec::lzma, "invalid quality codec");
@@ -181,25 +254,36 @@ void compress_file(const std::filesystem::path& input, const std::filesystem::pa
     Output destination(output);
     Bytes header; append(header, "MZPAQCPP"); put32(header, 1); put32(header, options.level);
     put32(header, uint8_t(options.quality)); put64(header, options.block_size); write_checked(destination.stream, header);
-    std::vector<Record> batch; uint64_t budget = 0, total = 0, count = 0, blocks = 0, index = 0;
-    uint32_t checksum = 0; Record record;
+    Totals totals;
+    auto consume = [&](PackedBlock& block) {
+        write_checked(destination.stream, std::move(block.header));
+        write(destination.stream, block.payload);
+        totals.add(block.raw, block.count);
+    };
+    std::vector<Record> batch; uint64_t budget = 0, index = 0;
+    auto submit = [&] {
+        work.submit([records = std::move(batch), options] { return pack_block(records, options); }, consume);
+        batch.clear();
+        budget = 0;
+    };
+    Record record;
     while (read_record(in, record, index + 1)) {
         ++index;
         auto cost = record.size() + 16;
         if (!batch.empty() && (cost > options.block_size - std::min(budget, options.block_size) || batch.size() >= 500000)) {
-            pack_block(destination.stream, batch, options, total, count, blocks, checksum);
-            batch.clear(); budget = 0;
+            submit();
         }
         budget += cost; batch.push_back(std::move(record));
     }
-    if (!batch.empty()) pack_block(destination.stream, batch, options, total, count, blocks, checksum);
-    Bytes footer; put32(footer, end_tag); put64(footer, total); put64(footer, count);
-    put64(footer, blocks); put32(footer, checksum); write_checked(destination.stream, footer);
+    if (!batch.empty()) submit();
+    work.finish(consume);
+    Bytes footer; put32(footer, end_tag); put64(footer, totals.bytes); put64(footer, totals.records);
+    put64(footer, totals.blocks); put32(footer, totals.checksum); write_checked(destination.stream, footer);
     destination.commit();
-    std::cerr << "Compressed " << count << " records, " << total << " bytes, " << blocks << " blocks\n";
+    std::cerr << "Compressed " << totals.records << " records, " << totals.bytes << " bytes, " << totals.blocks << " blocks\n";
 }
-void decompress_file(const std::filesystem::path& input, const std::filesystem::path& output) {
-    Output destination(output); decode_file(input, &destination.stream); destination.commit();
+void decompress_file(const std::filesystem::path& input, const std::filesystem::path& output, unsigned threads) {
+    Output destination(output); decode_file(input, &destination.stream, threads); destination.commit();
 }
-void test_file(const std::filesystem::path& input) { decode_file(input, nullptr); }
+void test_file(const std::filesystem::path& input, unsigned threads) { decode_file(input, nullptr, threads); }
 }

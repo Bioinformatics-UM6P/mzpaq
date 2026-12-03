@@ -112,6 +112,41 @@ class Integration(unittest.TestCase):
         self.roundtrip(b"@long\r\n" + b"acgt" * 10000 + b"\r\n+long\n" + b"I" * 40000,
                        block_size=1024, stem="long")
 
+    def test_parallel_blocks_preserve_archive_bytes_and_order(self):
+        content = fixture(100)[:-2]
+        source = self.root / "parallel.fastq"
+        source.write_bytes(content)
+        for quality in ("zpaq", "lzma"):
+            args = ("--quality", quality, "--block-size", 4096)
+            serial = self.root / f"{quality}-serial.mzq"
+            parallel = self.root / f"{quality}-parallel.mzq"
+            restored = self.root / f"{quality}-restored.fastq"
+            run("compress", source, serial, *args, "--threads", 1)
+            run("compress", source, parallel, *args, "--threads", 3)
+            data = parallel.read_bytes()
+            self.assertEqual(data, serial.read_bytes())
+            blocks, _ = frames(data)
+            self.assertGreater(len(blocks), 3)
+            self.assertTrue(any(block[2][3][0] == (4 if quality == "zpaq" else 3) for block in blocks))
+            run("test", serial, "--threads", 3)
+            run("decompress", serial, restored, "--threads", 3)
+            self.assertEqual(restored.read_bytes(), content)
+
+            broken = self.root / f"{quality}-broken.mzq"
+            failed_output = self.root / f"{quality}-failed.fastq"
+            damaged = bytearray(data)
+            damaged[blocks[1][0] + 36] ^= 1
+            broken.write_bytes(damaged)
+            self.assertIn(b"compressed block checksum mismatch", run("test", broken, "--threads", 3, ok=False).stderr)
+            run("decompress", broken, failed_output, "--threads", 3, ok=False)
+            self.assertFalse(failed_output.exists())
+
+        source.write_bytes(fixture(100) + b"incomplete\n")
+        failed_archive = self.root / "incomplete.mzq"
+        run("compress", source, failed_archive, "--threads", 3, "--block-size", 4096, ok=False)
+        self.assertFalse(failed_archive.exists())
+        self.assertFalse(list(self.root.glob("*.tmp-*")))
+
     def test_all_noncanonical_printable_symbols(self):
         seq = bytes(range(33, 127)) * 30
         self.roundtrip(b"@all\n" + seq + b"\n+\n" + b"!" * len(seq) + b"\n", stem="all-symbols")
@@ -172,6 +207,11 @@ class Integration(unittest.TestCase):
                      ("--block-size", "67108865"), ("--quality", "bad"), ("--unknown", "x"), ("--level",)):
             run("compress", source, self.root / "bad.mzq", *args, ok=False)
             self.assertFalse((self.root / "bad.mzq").exists())
+        for command in (("compress", source, self.root / "bad.mzq"),
+                        ("decompress", "missing.mzq", self.root / "bad.fq"),
+                        ("test", "missing.mzq")):
+            for invalid in (0, 33):
+                self.assertIn(b"threads must be 1..32", run(*command, "--threads", invalid, ok=False).stderr)
 
 
 if __name__ == "__main__":
